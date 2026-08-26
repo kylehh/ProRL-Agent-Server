@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import pytest
 
-from polar.gateway.engine import SGLangEngine, VLLMEngine, get_engine
+from polar.gateway.engine import (
+    DynamoEngine,
+    SGLangEngine,
+    TrainingSignalAlignmentError,
+    VLLMEngine,
+    get_engine,
+)
 
 
 def test_get_engine_returns_the_right_strategy() -> None:
+    assert isinstance(get_engine("dynamo"), DynamoEngine)
     assert isinstance(get_engine("sglang"), SGLangEngine)
     assert isinstance(get_engine("vllm"), VLLMEngine)
 
@@ -76,9 +83,7 @@ def test_vllm_prepare_request_forces_logprobs_when_absent() -> None:
 
 def test_vllm_normalize_renames_reasoning_to_reasoning_content() -> None:
     response = {
-        "choices": [
-            {"message": {"role": "assistant", "content": "a", "reasoning": "because"}}
-        ]
+        "choices": [{"message": {"role": "assistant", "content": "a", "reasoning": "because"}}]
     }
     message = VLLMEngine().normalize_response(response)["choices"][0]["message"]
     assert message["reasoning_content"] == "because"
@@ -127,3 +132,131 @@ def test_vllm_normalize_skips_token_id_stamp_on_length_mismatch() -> None:
     }
     content = VLLMEngine().normalize_response(response)["choices"][0]["logprobs"]["content"]
     assert "token_id" not in content[0]
+
+
+def test_dynamo_prepare_request_requests_named_training_fields() -> None:
+    request = {
+        "messages": [],
+        "nvext": {"extra_fields": ["timing", "completion_token_ids"]},
+    }
+    out = DynamoEngine().prepare_request(request)
+
+    assert out is request
+    assert out["logprobs"] is True
+    assert out["top_logprobs"] == 0
+    assert out["prompt_logprobs"] == 0
+    assert out["nvext"]["extra_fields"] == [
+        "timing",
+        "completion_token_ids",
+        "prompt_token_ids",
+        "prompt_logprobs",
+        "engine_data",
+    ]
+
+
+def test_dynamo_prepare_request_preserves_explicit_logprob_depth() -> None:
+    out = DynamoEngine().prepare_request({"top_logprobs": 3, "prompt_logprobs": 4})
+    assert out["top_logprobs"] == 3
+    assert out["prompt_logprobs"] == 4
+
+
+def test_dynamo_normalize_response_to_training_shape() -> None:
+    response = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": "hi"},
+                "logprobs": {
+                    "content": [
+                        {"token": "h", "logprob": -0.1},
+                        {"token": "i", "logprob": -0.2},
+                    ]
+                },
+            }
+        ],
+        "nvext": {
+            "prompt_token_ids": [1, 2],
+            "completion_token_ids": [10, 11],
+            "prompt_logprobs": [None, {"2": {"logprob": -0.3}}],
+        },
+    }
+
+    out = DynamoEngine().normalize_response(response)
+    choice = out["choices"][0]
+    assert choice["input_token_ids"] == [1, 2]
+    assert choice["token_ids"] == [10, 11]
+    assert [entry["token_id"] for entry in choice["logprobs"]["content"]] == [10, 11]
+    assert out["nvext"]["prompt_logprobs"][1]["2"]["logprob"] == -0.3
+
+
+def test_dynamo_normalize_rejects_internal_sampled_token_logprob_gap() -> None:
+    response = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": "a<b"},
+                "finish_reason": "stop",
+                "logprobs": {
+                    "content": [
+                        {"token": "a", "token_id": 10, "logprob": -0.1},
+                        {"token": "b", "token_id": 12, "logprob": -0.3},
+                    ]
+                },
+            }
+        ],
+        "nvext": {
+            "prompt_token_ids": [1, 2],
+            "completion_token_ids": [10, 11, 151645],
+        },
+    }
+
+    with pytest.raises(TrainingSignalAlignmentError, match="ID mismatch"):
+        DynamoEngine().normalize_response(response)
+
+
+def test_dynamo_normalize_allows_exact_qwen_eot_without_logprob() -> None:
+    response = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": "ab"},
+                "finish_reason": "stop",
+                "logprobs": {
+                    "content": [
+                        {"token": "a", "token_id": 10, "logprob": -0.1},
+                        {"token": "b", "token_id": 11, "logprob": -0.2},
+                    ]
+                },
+            }
+        ],
+        "nvext": {
+            "prompt_token_ids": [1, 2],
+            "completion_token_ids": [10, 11, 151645],
+        },
+    }
+
+    choice = DynamoEngine().normalize_response(response)["choices"][0]
+
+    assert choice["token_ids"] == [10, 11, 151645]
+    assert [entry["token_id"] for entry in choice["logprobs"]["content"]] == [10, 11]
+
+
+def test_dynamo_normalize_rejects_unknown_terminal_token_without_logprob() -> None:
+    response = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": "ab"},
+                "finish_reason": "stop",
+                "logprobs": {
+                    "content": [
+                        {"token": "a", "token_id": 10, "logprob": -0.1},
+                        {"token": "b", "token_id": 11, "logprob": -0.2},
+                    ]
+                },
+            }
+        ],
+        "nvext": {
+            "prompt_token_ids": [1, 2],
+            "completion_token_ids": [10, 11, 999],
+        },
+    }
+
+    with pytest.raises(TrainingSignalAlignmentError, match="length mismatch"):
+        DynamoEngine().normalize_response(response)

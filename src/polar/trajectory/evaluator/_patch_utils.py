@@ -17,6 +17,7 @@ tag themselves in the returned metadata.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
@@ -129,7 +130,9 @@ class BasePatchEvaluator(BaseTrajectoryEvaluator):
         patch_path.write_text(patch)
         metadata: dict[str, Any] = {
             "mode": self.MODE,
+            "patch": patch,
             "patch_path": str(patch_path),
+            "patch_sha256": hashlib.sha256(patch.encode()).hexdigest(),
             "report": {
                 "empty_generation": len(patch.strip()) == 0,
                 "resolved": False,
