@@ -160,6 +160,7 @@ class PrefixMergingBuilder(BaseTrajectoryBuilder):
         msg_acc = len(first_trace.prompt_messages)
 
         self._append_response_tokens(first_trace, stream_ids, response_slots, loss_mask)
+        calls = [self._call(first_trace, len(stream_ids) - len(prompt_ids))]
         response_messages.extend(deepcopy(m) for m in first_trace.response_messages)
         msg_acc += len(first_trace.response_messages)
         kept = 1
@@ -212,6 +213,7 @@ class PrefixMergingBuilder(BaseTrajectoryBuilder):
                 msg_acc += len(interstitial_msgs)
 
             self._append_response_tokens(Ci_trace, stream_ids, response_slots, loss_mask)
+            calls.append(self._call(Ci_trace, len(stream_ids) - len(prompt_ids)))
             response_messages.extend(deepcopy(m) for m in Ci_trace.response_messages)
             msg_acc += len(Ci_trace.response_messages)
 
@@ -238,7 +240,7 @@ class PrefixMergingBuilder(BaseTrajectoryBuilder):
             tools=deepcopy(first_trace.tools),
             finish_reason=last_kept_trace.finish_reason,
             response_logprobs=response_logprobs,
-            metadata=self._chain_metadata(chain[:kept]),
+            metadata={**self._chain_metadata(chain[:kept]), "calls": calls},
         )
 
     # ------------------------------------------------------------------
@@ -328,6 +330,13 @@ class PrefixMergingBuilder(BaseTrajectoryBuilder):
         # Interstitial slots (tool results, chat glue) get 0.0; loss_mask=0
         # makes the trainer ignore them.
         return [slot if slot is not None else 0.0 for slot in slots]
+
+    @staticmethod
+    def _call(trace: Trace, response_end: int) -> dict[str, Any]:
+        """One merged model call: where its sampled tokens end in the merged response, and its engine
+        data (weight versions), so a trainer can attribute versions per call."""
+        return {"response_end": response_end, "response_tokens": len(trace.response_ids),
+                "engine_data": deepcopy(trace.engine_data)}
 
     @staticmethod
     def _chain_metadata(chain: list[CompletionRecord]) -> dict[str, Any]:

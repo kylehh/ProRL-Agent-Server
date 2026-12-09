@@ -356,20 +356,40 @@ def _sample_weight_versions(
     per_call = getattr(types_module, "WeightVersionsPerCall", None)
     if per_call is None:
         return versions
+    calls = len(trace.metadata.get("completion_metadata") or [None])
+    merged = trace.metadata.get("calls")  # prefix_merging: each call's engine data, even for one call
+    if merged is not None or calls > 1:
+        if versions or merged is None or len(merged) != calls:
+            raise ValueError(
+                f"merged trace spans {calls} model calls; Miles needs per-call weight versions"
+            )
+        return [
+            _call_weight_versions(types_module, call["engine_data"],
+                                  output_end=prompt_len + call["response_end"],
+                                  output_tokens=call["response_tokens"])
+            for call in merged
+            if call["engine_data"].get("weight_version") is not None
+        ]
     if not versions:
         return []
-    calls = len(trace.metadata.get("completion_metadata") or [None])
-    if calls > 1:
-        raise ValueError(
-            f"merged trace spans {calls} model calls; Miles needs per-call weight versions"
-        )
-    if trace.engine_data.get("output_token_logprobs"):
+    return [_call_weight_versions(types_module, trace.engine_data, output_end=prompt_len + response_len,
+                                  output_tokens=response_len, version=versions[-1])]
+
+
+def _call_weight_versions(
+    types_module: Any, engine_data: dict[str, Any], *, output_end: int, output_tokens: int,
+    version: str | None = None,
+) -> Any:
+    """One model call's versions, as spans over the sample's tokens ending at output_end."""
+    per_call = types_module.WeightVersionsPerCall
+    if engine_data.get("output_token_logprobs"):
         # SGLang's own spans: a call retracted by a weight update finishes on the new version.
-        return [per_call.from_meta_info(trace.engine_data, output_end=prompt_len + response_len)]
+        return per_call.from_meta_info(engine_data, output_end=output_end)
+    start = output_end - output_tokens
     span = types_module.WeightVersionSpan(
-        version=versions[-1], abs_start=prompt_len, abs_end=prompt_len + response_len
+        version=version or engine_data["weight_version"], abs_start=start, abs_end=output_end
     )
-    return [per_call(spans=[span], output_start=prompt_len, prompt_tokens=prompt_len)]
+    return per_call(spans=[span], output_start=start, prompt_tokens=start)
 
 
 def _extract_routed_experts(
