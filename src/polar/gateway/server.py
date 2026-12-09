@@ -19,6 +19,7 @@ from polar.config import GatewayNodeConfig, TopologyConfig
 from polar.gateway.completion_writer import CompletionWriter
 from polar.gateway.detection import APIType, detect, extract_model
 from polar.gateway.engine import get_engine
+from polar.gateway.dispatcher import GatewayCapacityError
 from polar.gateway.node import GatewayNodeManager
 from polar.gateway.proxy import (
     InferenceClient,
@@ -81,7 +82,13 @@ def configure_server(topology_path: str = "topology.yaml", *, node_id: str | Non
 
 def _build_state(topology: TopologyConfig, node_id: str | None) -> GatewayState:
     node = topology.select_gateway_node(node_id)
-    inference = InferenceClient(node.inference_base_url, get_engine(node.engine))
+    inference = InferenceClient(
+        node.inference_base_url,
+        get_engine(
+            node.engine,
+            metadata_upload_base_url=node.inference.metadata_upload_base_url,
+        ),
+    )
     persistence_config = topology.gateway.completion_persistence
     save_dir = topology.rollout.save_dir
     completion_writer = CompletionWriter(
@@ -104,6 +111,7 @@ def _build_state(topology: TopologyConfig, node_id: str | None) -> GatewayState:
         max_init_workers=node.max_init_workers,
         max_run_workers=node.max_run_workers,
         max_postrun_workers=node.max_postrun_workers,
+        max_active_sessions=node.max_active_sessions,
         storage=storage,
         session_registry=session_registry,
         builders=builder_registry,
@@ -111,6 +119,7 @@ def _build_state(topology: TopologyConfig, node_id: str | None) -> GatewayState:
         default_runtime=node.default_runtime,
         rollout_server_url=topology.gateway.rollout_server_url or None,
         heartbeat_interval_seconds=topology.gateway.heartbeat_interval_seconds,
+        session_finalizer=inference.finalize_session,
     )
     return GatewayState(
         topology=topology,
@@ -531,6 +540,8 @@ async def create_session(request: Request):
         dispatch_request = SessionDispatchRequest.model_validate(body)
         try:
             await state.node_manager.dispatch(dispatch_request)
+        except GatewayCapacityError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
@@ -615,6 +626,10 @@ async def proxy_request(request: Request, path: str):
         return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
 
     headers = {k: v for k, v in request.headers.items()}
+    identity_headers = state.inference.engine.identity_headers(headers)
+    if not identity_headers and state.inference.engine.name in {"dynamo", "dynamo-native"}:
+        from polar.gateway.identity import canonical_dynamo_identity_headers
+        identity_headers = canonical_dynamo_identity_headers(headers, request=body)
     full_path = request.url.path
     api_type = detect(full_path, headers, body)
     try:
@@ -654,6 +669,7 @@ async def proxy_request(request: Request, path: str):
             openai_request,
             body,
             session_id,
+            identity_headers=identity_headers,
             original_model=original_model,
             session_info=session_info,
         )
@@ -663,6 +679,7 @@ async def proxy_request(request: Request, path: str):
         openai_request,
         body,
         session_id,
+        identity_headers=identity_headers,
         original_model=original_model,
         session_info=session_info,
     )
@@ -675,12 +692,17 @@ async def _handle_non_streaming(
     original_request: dict[str, Any],
     session_id: str,
     *,
+    identity_headers: dict[str, str],
     original_model: str,
     session_info: Any | None,
 ) -> JSONResponse:
     state = get_state()
     try:
-        response = await state.inference.completion(openai_request)
+        response = await state.inference.completion(
+            openai_request,
+            identity_headers=identity_headers,
+            owner_session_id=session_id,
+        )
     except UpstreamError as exc:
         logger.warning("Non-streaming upstream error for session %s: %s", session_id, exc)
         return _upstream_error_response(api_type, exc)
@@ -708,6 +730,7 @@ async def _handle_streaming(
     original_request: dict[str, Any],
     session_id: str,
     *,
+    identity_headers: dict[str, str],
     original_model: str,
     session_info: Any | None,
 ) -> StreamingResponse | JSONResponse:
@@ -715,10 +738,17 @@ async def _handle_streaming(
     non_stream_request = {k: v for k, v in openai_request.items() if k != "stream_options"}
     non_stream_request["stream"] = False
     try:
-        response = await state.inference.completion(non_stream_request)
+        response = await state.inference.completion(
+            non_stream_request,
+            identity_headers=identity_headers,
+            owner_session_id=session_id,
+        )
     except UpstreamError as exc:
         logger.warning("Upstream error for streaming session %s: %s", session_id, exc)
         return _upstream_error_response(api_type, exc)
+
+    if "seed" in non_stream_request:
+        openai_request["seed"] = non_stream_request["seed"]
 
     state.storage.save_message(
         session_id,
