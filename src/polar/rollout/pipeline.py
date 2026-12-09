@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -13,6 +12,11 @@ from pathlib import Path
 import httpx
 
 from polar.platform.events import EventBus
+from polar.platform.result_store import (
+    compressed_result_path,
+    read_result_json,
+    write_result_json,
+)
 from polar.rollout.balancer import NodeScheduler
 from polar.rollout.models import SessionContext, SessionDispatchRequest, SessionResult, SessionStatus
 from polar.trajectory.models import Trajectory
@@ -92,6 +96,33 @@ class Pipeline:
             *(self._dispatch_and_collect(session, on_result) for session in sessions)
         )
 
+    async def run_batch_to_store(
+        self,
+        sessions: list[SessionContext],
+        *,
+        on_result: ResultCallback | None = None,
+    ) -> list[str]:
+        """Run sessions and release each result after durable persistence."""
+        if self.save_dir is None:
+            raise RuntimeError("path result delivery requires a rollout save directory")
+        await self.start()
+        await asyncio.gather(
+            *(
+                self._dispatch_and_collect(session, on_result, retain_result=False)
+                for session in sessions
+            )
+        )
+        result_paths = [
+            self.result_path_for(session.task_id, session.session_id)
+            for session in sessions
+        ]
+        if any(path is None for path in result_paths):
+            raise RuntimeError("path result delivery did not resolve every result path")
+        resolved_paths = [str(path) for path in result_paths]
+        if not self.results_exist(resolved_paths):
+            raise RuntimeError("path result delivery is missing a persisted result")
+        return resolved_paths
+
     async def accept_callback_result(self, result: SessionResult) -> bool:
         async with self._pending_lock:
             future = self._pending.get(result.session_id)
@@ -109,11 +140,43 @@ class Pipeline:
         path = self._result_path(task_id, session_id)
         return None if path is None else str(path)
 
+    def load_results(self, result_paths: list[str]) -> list[SessionResult]:
+        """Load ordered session results from the durable rollout store."""
+        return [self._load_result(path) for path in result_paths]
+
+    @staticmethod
+    def results_exist(result_paths: list[str]) -> bool:
+        """Return true when every expected durable result is present."""
+        return bool(result_paths) and all(Path(path).is_file() for path in result_paths)
+
+    @staticmethod
+    def _load_result(result_path: str) -> SessionResult:
+        path = Path(result_path)
+        try:
+            payload = read_result_json(path)
+        except Exception as exc:
+            raise RuntimeError(f"failed to load persisted rollout result {path}") from exc
+
+        trajectory = payload.get("trajectory")
+        if not isinstance(trajectory, dict):
+            raise ValueError(f"persisted rollout result has no trajectory object: {path}")
+
+        # The stable on-disk shape stores terminal status and error once, at the
+        # session level. Restore the required trajectory fields during hydration.
+        trajectory.setdefault("status", payload.get("status"))
+        trajectory.setdefault("error", payload.get("error"))
+        try:
+            return SessionResult.model_validate(payload)
+        except Exception as exc:
+            raise ValueError(f"invalid persisted rollout result {path}") from exc
+
     async def _dispatch_and_collect(
         self,
         session: SessionContext,
         callback: ResultCallback | None,
-    ) -> SessionResult:
+        *,
+        retain_result: bool = True,
+    ) -> SessionResult | None:
         if self._client is None:
             raise RuntimeError("pipeline has not been started")
 
@@ -141,6 +204,16 @@ class Pipeline:
                 },
             )
             result = await self._wait_for_result(session, dispatch_request, future)
+            if result.task_id != session.task_id:
+                raise ValueError(
+                    f"callback task_id {result.task_id!r} does not match "
+                    f"pending task_id {session.task_id!r}"
+                )
+            if result.session_id != session.session_id:
+                raise ValueError(
+                    f"callback session_id {result.session_id!r} does not match "
+                    f"pending session_id {session.session_id!r}"
+                )
         except TimeoutError as exc:
             logger.warning("Session %s timed out in rollout pipeline", session.session_id)
             result = self._failure_result(session, status=SessionStatus.TIMEOUT, error=str(exc))
@@ -151,14 +224,15 @@ class Pipeline:
             async with self._pending_lock:
                 self._pending.pop(session.session_id, None)
 
-        await asyncio.to_thread(self._persist_result, result)
-        session.rollout_result = result
         try:
+            await asyncio.to_thread(self._persist_result, result)
+            if retain_result:
+                session.rollout_result = result
             if callback is not None:
                 maybe_awaitable = callback(result)
                 if inspect.isawaitable(maybe_awaitable):
                     await maybe_awaitable
-            return result
+            return result if retain_result else None
         finally:
             await self._cleanup_session(session)
 
@@ -167,7 +241,10 @@ class Pipeline:
             raise RuntimeError("pipeline has not been started")
 
         while True:
-            node = self.scheduler.acquire_node()
+            required_node = session.request.metadata.get("required_gateway_node_id")
+            if required_node is not None and (not isinstance(required_node, str) or not required_node):
+                raise ValueError("required_gateway_node_id must be a nonempty string")
+            node = self.scheduler.acquire_node(required_node_id=required_node)
             if node is None:
                 remaining_timeout = self._remaining_timeout_seconds(session)
                 await asyncio.sleep(min(self.dispatch_poll_interval_seconds, remaining_timeout))
@@ -197,12 +274,18 @@ class Pipeline:
                 response.raise_for_status()
                 return dispatch_request
             except Exception as exc:
-                if await self._accepted_duplicate_dispatch(
-                    exc, node.gateway_url, session, dispatch_request
-                ):
-                    return dispatch_request
+                capacity_rejected = (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code == 429
+                )
+                if not capacity_rejected:
+                    if await self._accepted_duplicate_dispatch(
+                        exc, node.gateway_url, session, dispatch_request
+                    ):
+                        return dispatch_request
                 self.scheduler.release_reservation(node.node_id)
-                self.scheduler.mark_unhealthy(node.node_id)
+                if not capacity_rejected:
+                    self.scheduler.mark_unhealthy(node.node_id)
                 try:
                     remaining_timeout = self._remaining_timeout_seconds(session)
                 except TimeoutError:
@@ -410,15 +493,27 @@ class Pipeline:
         path = self._result_path(result.task_id, result.session_id)
         if path is None:
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(self._storage_payload(result), separators=(",", ":"), default=str)
-        )
+        write_result_json(path, self._storage_payload(result))
 
     def _result_path(self, task_id: str, session_id: str) -> Path | None:
         if self.save_dir is None:
             return None
-        return self.save_dir / f"task_{task_id}" / f"ses_{session_id}.json"
+        for label, value in (("task_id", task_id), ("session_id", session_id)):
+            if (
+                not value
+                or value in {".", ".."}
+                or "/" in value
+                or "\\" in value
+                or "\x00" in value
+            ):
+                raise ValueError(f"invalid rollout {label}: {value!r}")
+        save_dir = self.save_dir.resolve()
+        path = compressed_result_path(
+            save_dir / f"task_{task_id}", session_id
+        ).resolve()
+        if not path.is_relative_to(save_dir):
+            raise ValueError(f"rollout result path escapes save_dir: {path}")
+        return path
 
     @staticmethod
     def _storage_payload(result: SessionResult) -> dict[str, object]:

@@ -12,6 +12,18 @@ from polar.gateway.completion_writer import CompletionWriter
 from polar.trajectory.models import CompletionRecord, CompletionSession
 
 
+BUDGET_TERMINAL_REASON_BY_CODE = {
+    "session_token_budget_stopped": "budget_policy_stop",
+    "session_token_budget_preflight_failure": "budget_preflight_failure",
+    "session_token_budget_unknown_usage": "budget_unknown_usage",
+}
+_BUDGET_TERMINAL_PRIORITY = {
+    "budget_policy_stop": 10,
+    "budget_preflight_failure": 20,
+    "budget_unknown_usage": 30,
+}
+
+
 @dataclass(slots=True)
 class _SessionState:
     session_id: str
@@ -22,6 +34,7 @@ class _SessionState:
     model_used: str | None = None
     api_type: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    budget_terminal: dict[str, str] | None = None
     completions: list[CompletionRecord] = field(default_factory=list)
 
 
@@ -146,6 +159,21 @@ class SessionStore:
                 return None
             return self._metadata_payload_locked(state)
 
+    def record_budget_terminal(
+        self, session_id: str, *, reason: str, code: str
+    ) -> dict[str, str]:
+        """Record one bounded, gateway-generated budget terminal reason."""
+        if BUDGET_TERMINAL_REASON_BY_CODE.get(code) != reason:
+            raise ValueError("unknown budget terminal reason")
+        with self._lock:
+            state = self._get_or_create_session_locked(session_id, created_at=None)
+            current = state.budget_terminal
+            if current is None or _BUDGET_TERMINAL_PRIORITY[reason] > _BUDGET_TERMINAL_PRIORITY[
+                current["reason"]
+            ]:
+                state.budget_terminal = {"reason": reason, "code": code}
+            return dict(state.budget_terminal)
+
     def load_completion_session(self, session_id: str) -> CompletionSession:
         """Load the typed completion session from in-memory state."""
         with self._lock:
@@ -208,9 +236,17 @@ class SessionStore:
         state.model_used = self._merge_field(state.model_used, model_used)
         state.api_type = self._merge_field(state.api_type, api_type)
         if metadata:
-            state.metadata.update(metadata)
+            # This field is reserved for the gateway's typed terminal marker.
+            state.metadata.update(
+                (key, value)
+                for key, value in metadata.items()
+                if key != "polar_budget_terminal"
+            )
 
     def _metadata_payload_locked(self, state: _SessionState) -> dict[str, Any]:
+        metadata = dict(state.metadata)
+        if state.budget_terminal is not None:
+            metadata["polar_budget_terminal"] = dict(state.budget_terminal)
         return {
             "session_id": state.session_id,
             "created_at": state.created_at,
@@ -219,7 +255,7 @@ class SessionStore:
             "model_requested": state.model_requested,
             "model_used": state.model_used,
             "api_type": state.api_type,
-            "metadata": dict(state.metadata),
+            "metadata": metadata,
         }
 
     @staticmethod

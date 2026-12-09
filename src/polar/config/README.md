@@ -59,7 +59,7 @@ falls back to `rollout.public_url` when omitted.
 | `host` / `port` | str / int | `0.0.0.0` / `8081` |
 | `public_url` | str | derived from `host:port` |
 | `model_served` | str | `""` |
-| `inference.engine` | `sglang` \| `vllm` | `sglang` |
+| `inference.engine` | `sglang` \| `vllm` \| `dynamo` | `sglang` |
 | `inference.base_url` | str | `http://127.0.0.1:8000` |
 | `max_init_workers` | int | `4` |
 | `max_run_workers` | int | `2` |
@@ -87,7 +87,7 @@ gateway:
       max_run_workers: 4
       max_postrun_workers: 4
       inference:
-        engine: sglang   # or vllm
+        engine: sglang   # or vllm or dynamo
         base_url: http://127.0.0.1:8000
 ```
 
