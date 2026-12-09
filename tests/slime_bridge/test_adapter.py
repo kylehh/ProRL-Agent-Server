@@ -34,6 +34,8 @@ class FakeSample:
         session_id: str,
         metadata: dict,
         remove_sample: bool = False,
+        weight_versions: list | None = None,
+        rollout_routed_experts=None,
     ) -> None:
         self.group_index = group_index
         self.index = index
@@ -49,6 +51,8 @@ class FakeSample:
         self.session_id = session_id
         self.metadata = metadata
         self.remove_sample = remove_sample
+        self.weight_versions = weight_versions
+        self.rollout_routed_experts = rollout_routed_experts
 
 
 def _session_result(

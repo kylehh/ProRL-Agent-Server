@@ -75,11 +75,10 @@ def test_dynamo_completion_uses_frontend_and_strict_header_allowlist() -> None:
             assert body["stream"] is False
             assert body["logprobs"] is True
             assert body["top_logprobs"] == 0
-            assert body["prompt_logprobs"] == 0
+            assert "prompt_logprobs" not in body
             assert body["nvext"]["extra_fields"] == [
                 "prompt_token_ids",
                 "completion_token_ids",
-                "prompt_logprobs",
                 "engine_data",
             ]
             return httpx.Response(
@@ -97,7 +96,6 @@ def test_dynamo_completion_uses_frontend_and_strict_header_allowlist() -> None:
                     "nvext": {
                         "prompt_token_ids": [1, 2, 3],
                         "completion_token_ids": [4],
-                        "prompt_logprobs": [None, {}, {}],
                     },
                 },
             )

@@ -250,7 +250,7 @@ def test_adapter_rollout_log_probs_are_identical_across_engines() -> None:
     vllm = build_trace_from_completion(_vllm_record("c1", **common))
 
     kwargs = dict(
-        response_len=4,
+        response_ids=[10, 11, 12, 13],
         loss_mask=[1, 1, 1, 1],
         require_trainable_logprobs=True,
         session_id="s",

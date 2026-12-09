@@ -144,14 +144,18 @@ def test_dynamo_prepare_request_requests_named_training_fields() -> None:
     assert out is request
     assert out["logprobs"] is True
     assert out["top_logprobs"] == 0
-    assert out["prompt_logprobs"] == 0
+    assert "prompt_logprobs" not in out
+    assert isinstance(out["seed"], int) and 0 <= out["seed"] < 2**31
     assert out["nvext"]["extra_fields"] == [
         "timing",
         "completion_token_ids",
         "prompt_token_ids",
-        "prompt_logprobs",
         "engine_data",
     ]
+
+
+def test_dynamo_prepare_request_keeps_an_explicit_seed() -> None:
+    assert DynamoEngine().prepare_request({"messages": [], "seed": 7})["seed"] == 7
 
 
 def test_dynamo_prepare_request_preserves_explicit_logprob_depth() -> None:
