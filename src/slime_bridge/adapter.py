@@ -543,6 +543,8 @@ def _scheduler_metadata(result: "SessionResult", trace: "Trace | None") -> dict[
 
 
 def _sample_status(Sample: Any, result: "SessionResult", trace: "Trace") -> Any:
+    if _is_policy_truncation(result):
+        return Sample.Status.TRUNCATED
     trajectory_status = result.trajectory.status
     if trajectory_status == "TIMEOUT" or result.status == "TIMEOUT":
         return Sample.Status.ABORTED
@@ -551,6 +553,40 @@ def _sample_status(Sample: Any, result: "SessionResult", trace: "Trace") -> Any:
     if trace.finish_reason == "length":
         return Sample.Status.TRUNCATED
     return Sample.Status.COMPLETED
+
+
+def _is_policy_truncation(result: "SessionResult") -> bool:
+    """Return true when a deliberate policy horizon stopped the session.
+
+    Token-budget interrupts carry an authenticated gateway marker. Harbor's
+    agent wall-clock horizon is reported as ``step N timed out``. Require at
+    least one completed trace for the latter so an initialization timeout or
+    an empty environment failure remains an infrastructure abort.
+    """
+    for metadata in (
+        getattr(result, "metadata", None),
+        getattr(result.trajectory, "metadata", None),
+    ):
+        if not isinstance(metadata, dict):
+            continue
+        terminal = metadata.get("polar_budget_terminal")
+        if (
+            isinstance(terminal, dict)
+            and terminal.get("reason") == "budget_policy_stop"
+            and terminal.get("code") == "session_token_budget_stopped"
+        ):
+            return True
+
+    error = str(result.error or result.trajectory.error or "")
+    words = error.split()
+    return (
+        result.status == "TIMEOUT"
+        and bool(result.trajectory.traces)
+        and len(words) == 4
+        and words[0] == "step"
+        and words[1].isdigit()
+        and words[2:] == ["timed", "out"]
+    )
 
 
 def _extract_rollout_log_probs(

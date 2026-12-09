@@ -56,6 +56,8 @@ def _session_result(
     trace: Trace | None = None,
     traces: list[Trace] | None = None,
     status: SessionStatus = SessionStatus.COMPLETED,
+    error: str | None = None,
+    metadata: dict | None = None,
 ) -> SessionResult:
     if traces is None:
         assert trace is not None
@@ -64,15 +66,67 @@ def _session_result(
         session_id="session-1",
         task_id="task-1",
         status=status,
+        error=error,
         node_id="node-a",
         timing=SessionTiming(init_ms=1.0, run_ms=2.0, postrun_ms=3.0),
-        metadata={"policy_version": 5},
+        metadata={"policy_version": 5, **(metadata or {})},
         trajectory=Trajectory(
             status="COMPLETED" if status == SessionStatus.COMPLETED else "TIMEOUT",
             metadata={"rollout_step": 7},
             traces=traces,
         ),
     )
+
+
+def test_agent_horizon_timeout_keeps_completed_policy_tokens(monkeypatch) -> None:
+    monkeypatch.setattr(adapter, "_load_sample_type", lambda: FakeSample)
+    trace = Trace(
+        prompt_ids=[1, 2], response_ids=[3, 4], loss_mask=[1, 1],
+        response_logprobs=[-0.1, -0.2], reward=0.0,
+    )
+    sample = session_result_to_samples(
+        _session_result(trace=trace, status=SessionStatus.TIMEOUT,
+                        error="step 0 timed out"),
+        group_index=11, trajectory_index=2,
+    )[0]
+    assert sample.status == FakeSample.Status.TRUNCATED
+    assert sample.reward == {"score": 0.0}
+    assert sample.loss_mask == [1, 1]
+    assert sample.rollout_log_probs == [-0.1, -0.2]
+    assert sample.remove_sample is False
+
+
+def test_token_budget_stop_keeps_completed_policy_tokens(monkeypatch) -> None:
+    monkeypatch.setattr(adapter, "_load_sample_type", lambda: FakeSample)
+    trace = Trace(prompt_ids=[1], response_ids=[2], loss_mask=[1],
+                  response_logprobs=[-0.1], reward=0.0)
+    sample = session_result_to_samples(
+        _session_result(
+            trace=trace, status=SessionStatus.ERROR, error="agent interrupted",
+            metadata={"polar_budget_terminal": {
+                "reason": "budget_policy_stop",
+                "code": "session_token_budget_stopped",
+            }},
+        ),
+        group_index=11, trajectory_index=2,
+    )[0]
+    assert sample.status == FakeSample.Status.TRUNCATED
+    assert sample.reward == {"score": 0.0}
+    assert sample.loss_mask == [1]
+    assert sample.remove_sample is False
+
+
+def test_infrastructure_timeout_remains_aborted(monkeypatch) -> None:
+    monkeypatch.setattr(adapter, "_load_sample_type", lambda: FakeSample)
+    trace = Trace(prompt_ids=[1], response_ids=[2], loss_mask=[1],
+                  response_logprobs=[-0.1], reward=0.0)
+    sample = session_result_to_samples(
+        _session_result(trace=trace, status=SessionStatus.TIMEOUT,
+                        error="upstream request timed out"),
+        group_index=11, trajectory_index=2,
+    )[0]
+    assert sample.status == FakeSample.Status.ABORTED
+    assert sample.loss_mask == [0]
 
 
 def test_session_result_to_samples_converts_trace_to_slime_like_sample(monkeypatch) -> None:
