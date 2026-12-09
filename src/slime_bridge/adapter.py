@@ -17,6 +17,7 @@ import hashlib
 import inspect
 import logging
 import math
+import sys
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
@@ -167,7 +168,13 @@ def _build_sample(
             trace_index=trace_index,
             uploaded_metadata=uploaded_metadata,
         )
-    weight_versions = _extract_weight_versions(trace, uploaded_metadata)
+    weight_versions = _sample_weight_versions(
+        Sample,
+        trace,
+        _extract_weight_versions(trace, uploaded_metadata),
+        prompt_len=len(prompt_ids),
+        response_len=len(response_ids),
+    )
     rollout_routed_experts = None
     if deferred_metadata_ref is None:
         rollout_routed_experts = _extract_routed_experts(
@@ -339,6 +346,30 @@ def _extract_weight_versions(
     if value is None:
         value = uploaded_value
     return [] if value is None else [str(value)]
+
+
+def _sample_weight_versions(
+    Sample: Any, trace: "Trace", versions: list[str], *, prompt_len: int, response_len: int
+) -> list[Any]:
+    """Miles records versions per model call, as spans over the sample's tokens; Slime takes strings."""
+    types_module = sys.modules[Sample.__module__]
+    per_call = getattr(types_module, "WeightVersionsPerCall", None)
+    if per_call is None:
+        return versions
+    if not versions:
+        return []
+    calls = len(trace.metadata.get("completion_metadata") or [None])
+    if calls > 1:
+        raise ValueError(
+            f"merged trace spans {calls} model calls; Miles needs per-call weight versions"
+        )
+    if trace.engine_data.get("output_token_logprobs"):
+        # SGLang's own spans: a call retracted by a weight update finishes on the new version.
+        return [per_call.from_meta_info(trace.engine_data, output_end=prompt_len + response_len)]
+    span = types_module.WeightVersionSpan(
+        version=versions[-1], abs_start=prompt_len, abs_end=prompt_len + response_len
+    )
+    return [per_call(spans=[span], output_start=prompt_len, prompt_tokens=prompt_len)]
 
 
 def _extract_routed_experts(
