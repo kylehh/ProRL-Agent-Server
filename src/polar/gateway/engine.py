@@ -28,6 +28,8 @@ from abc import ABC
 from collections.abc import Mapping
 import math
 from typing import Any
+import secrets
+import uuid
 
 from polar.gateway.identity import canonical_dynamo_identity_headers
 
@@ -63,6 +65,12 @@ class InferenceEngine(ABC):
         """
         return response
 
+    def attach_request_metadata(
+        self, request: dict[str, Any], response: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Attach caller-known request metadata needed after the response."""
+        return response
+
     def identity_headers(self, headers: Mapping[str, str]) -> dict[str, str]:
         """Return approved inference identity headers for this backend."""
         return {}
@@ -92,6 +100,10 @@ class SGLangEngine(InferenceEngine):
         request = super().prepare_request(request)  # logprobs=True
         request["return_prompt_token_ids"] = True
         request["return_meta_info"] = True
+        # Session budgets count uncached input plus generated tokens. Ask
+        # source SGLang to include the authoritative cache-hit count in the
+        # OpenAI usage object so the gateway can settle each reservation.
+        request["return_cached_tokens_details"] = True
         return request
 
     def normalize_response(self, response: dict[str, Any]) -> dict[str, Any]:
@@ -101,6 +113,23 @@ class SGLangEngine(InferenceEngine):
         for choice in choices:
             if not isinstance(choice, dict):
                 continue
+            # SGLang currently reports the authoritative radix-cache hit count
+            # in choice.meta_info, while the OpenAI usage extension can remain
+            # null. Preserve it in the canonical usage object before removing
+            # the duplicate backend metadata below.
+            meta_info = choice.get("meta_info")
+            cached_tokens = (
+                meta_info.get("cached_tokens")
+                if isinstance(meta_info, dict)
+                else None
+            )
+            usage = response.get("usage")
+            if type(cached_tokens) is int and cached_tokens >= 0 and isinstance(usage, dict):
+                details = usage.get("prompt_tokens_details")
+                if not isinstance(details, dict):
+                    details = {}
+                    usage["prompt_tokens_details"] = details
+                details["cached_tokens"] = cached_tokens
             self._canonicalize_prompt_token_ids(choice)
             self._canonicalize_response_token_ids(choice)
             self._stamp_token_ids_onto_logprobs(choice)
@@ -244,14 +273,21 @@ class DynamoEngine(InferenceEngine):
     _RESPONSE_FIELDS = (
         "prompt_token_ids",
         "completion_token_ids",
-        "prompt_logprobs",
         "engine_data",
     )
+
+    def __init__(self, *, metadata_upload_base_url: str | None = None) -> None:
+        self.metadata_upload_base_url = (
+            metadata_upload_base_url.rstrip("/")
+            if metadata_upload_base_url is not None
+            else None
+        )
 
     def prepare_request(self, request: dict[str, Any]) -> dict[str, Any]:
         request = super().prepare_request(request)
         request.setdefault("top_logprobs", 0)
-        request.setdefault("prompt_logprobs", 0)
+        if request.get("seed") is None:
+            request["seed"] = secrets.randbits(31)
 
         nvext = request.setdefault("nvext", {})
         if not isinstance(nvext, dict):
@@ -262,17 +298,65 @@ class DynamoEngine(InferenceEngine):
         for field in self._RESPONSE_FIELDS:
             if field not in extra_fields:
                 extra_fields.append(field)
+        if self.metadata_upload_base_url is not None:
+            nvext["metadata_upload"] = {
+                "url": f"{self.metadata_upload_base_url}/{uuid.uuid4().hex}"
+            }
+        else:
+            nvext.pop("metadata_upload", None)
         return request
+
+    def attach_request_metadata(
+        self, request: dict[str, Any], response: dict[str, Any]
+    ) -> dict[str, Any]:
+        request_nvext = request.get("nvext")
+        upload = (
+            request_nvext.get("metadata_upload")
+            if isinstance(request_nvext, dict)
+            else None
+        )
+        upload_url = upload.get("url") if isinstance(upload, dict) else None
+        if not isinstance(upload_url, str) or not upload_url.strip():
+            return response
+
+        response_nvext = response.setdefault("nvext", {})
+        if not isinstance(response_nvext, dict):
+            raise TrainingSignalAlignmentError(
+                "Dynamo response nvext must be an object"
+            )
+        engine_data = response_nvext.setdefault("engine_data", {})
+        if not isinstance(engine_data, dict):
+            raise TrainingSignalAlignmentError(
+                "Dynamo response nvext.engine_data must be an object"
+            )
+        engine_data["metadata_upload_uri"] = (
+            f"{upload_url.strip().rstrip('/')}/choice_0.msgpack.zst"
+        )
+        request_id = engine_data.get("metadata_upload_request_id")
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise TrainingSignalAlignmentError(
+                "Dynamo deferred metadata response is missing worker request identity"
+            )
+        engine_data["metadata_upload_request_id"] = request_id.strip()
+        return response
 
     def normalize_response(self, response: dict[str, Any]) -> dict[str, Any]:
         choices = response.get("choices")
         nvext = response.get("nvext")
-        if not isinstance(choices, list) or not choices or not isinstance(nvext, dict):
-            return response
+        if not isinstance(choices, list) or not choices:
+            raise TrainingSignalAlignmentError(
+                "Dynamo response is missing a completion choice"
+            )
+        if not isinstance(nvext, dict):
+            raise TrainingSignalAlignmentError(
+                "Dynamo response is missing nvext training signals"
+            )
 
         choice = choices[0]
         if not isinstance(choice, dict):
-            return response
+            raise TrainingSignalAlignmentError(
+                "Dynamo response completion choice must be an object"
+            )
         prompt_token_ids = nvext.get("prompt_token_ids")
         if isinstance(prompt_token_ids, list):
             choice["input_token_ids"] = list(prompt_token_ids)
@@ -280,20 +364,39 @@ class DynamoEngine(InferenceEngine):
         if isinstance(completion_token_ids, list):
             choice["token_ids"] = list(completion_token_ids)
         self._stamp_token_ids_onto_logprobs(choice)
-        self._require_aligned_training_signals(choice)
+        engine_data = nvext.get("engine_data")
+        deferred_metadata = (
+            engine_data.get("metadata_upload_uri")
+            if isinstance(engine_data, dict)
+            else None
+        )
+        self._require_aligned_training_signals(
+            choice,
+            allow_deferred_logprobs=isinstance(deferred_metadata, str),
+        )
         return response
 
     @staticmethod
-    def _require_aligned_training_signals(choice: dict[str, Any]) -> None:
+    def _require_aligned_training_signals(
+        choice: dict[str, Any], *, allow_deferred_logprobs: bool = False
+    ) -> None:
         """Reject incomplete Dynamo token/logprob pairs before they enter a trajectory."""
 
         token_ids = choice.get("token_ids")
         logprobs = choice.get("logprobs")
         content = logprobs.get("content") if isinstance(logprobs, dict) else None
-        if not isinstance(token_ids, list) or not isinstance(content, list):
+        if not isinstance(token_ids, list):
             raise TrainingSignalAlignmentError(
-                "Dynamo response is missing completion token IDs or logprobs"
+                "Dynamo response is missing completion token IDs"
             )
+        if not token_ids:
+            raise TrainingSignalAlignmentError(
+                "Dynamo response contains zero completion tokens"
+            )
+        if not isinstance(content, list):
+            if allow_deferred_logprobs:
+                return
+            raise TrainingSignalAlignmentError("Dynamo response is missing logprobs")
         finish_reason = str(choice.get("finish_reason") or "")
         qwen_terminal_suffix = (
             finish_reason in {"stop", "tool_calls", "stop_sequence", "end_turn"}
@@ -329,11 +432,24 @@ _ENGINES: dict[str, type[InferenceEngine]] = {
 }
 
 
-def get_engine(name: str) -> InferenceEngine:
+def get_engine(
+    name: str, *, metadata_upload_base_url: str | None = None
+) -> InferenceEngine:
     """Return the configured inference engine strategy."""
+    if name == "dynamo-native":
+        if metadata_upload_base_url is not None:
+            raise ValueError("Native responses are persisted by ProRL; metadata_upload_base_url must be unset")
+        from prorl_native_generate import NativeGenerateEngine
+        return NativeGenerateEngine()
     try:
         engine_cls = _ENGINES[name]
     except KeyError:
         supported = ", ".join(sorted(_ENGINES))
         raise ValueError(f"Unknown inference engine {name!r}; supported: {supported}") from None
+    if engine_cls is DynamoEngine:
+        return engine_cls(metadata_upload_base_url=metadata_upload_base_url)
+    if metadata_upload_base_url is not None:
+        raise ValueError(
+            "metadata_upload_base_url is supported only for the Dynamo engine"
+        )
     return engine_cls()

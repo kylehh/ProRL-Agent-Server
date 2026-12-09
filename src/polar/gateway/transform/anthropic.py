@@ -7,6 +7,7 @@ Aligned with agent-harness-proxy/src/harness_proxy/transform/anthropic.py.
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -69,6 +70,10 @@ class AnthropicStreamState:
         events: list[dict[str, Any]] = []
 
         if is_first:
+            initial_usage = AnthropicTransformer()._usage_to_anthropic(
+                chunk.get("usage") or {}
+            )
+            initial_usage["output_tokens"] = 0
             events.append(
                 {
                     "type": "message_start",
@@ -80,7 +85,7 @@ class AnthropicStreamState:
                         "model": self.model,
                         "stop_reason": None,
                         "stop_sequence": None,
-                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "usage": initial_usage,
                     },
                 }
             )
@@ -359,7 +364,10 @@ class AnthropicTransformer(BaseTransformer):
         if "model" in body:
             result["model"] = body["model"]
 
-        if "temperature" in body:
+        temperature_override = os.environ.get("POLAR_GATEWAY_TEMPERATURE_OVERRIDE")
+        if temperature_override is not None:
+            result["temperature"] = float(temperature_override)
+        elif "temperature" in body:
             result["temperature"] = body["temperature"]
         if "top_p" in body:
             result["top_p"] = body["top_p"]

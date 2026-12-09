@@ -20,13 +20,26 @@ class _StrictModel(BaseModel):
 
 
 class _InferenceConfig(_StrictModel):
-    engine: Literal["sglang", "vllm"] = "sglang"
+    engine: Literal["sglang", "vllm", "dynamo", "dynamo-native"] = "sglang"
     base_url: str = "http://127.0.0.1:8000"
+    metadata_upload_base_url: str | None = None
 
     @field_validator("base_url")
     @classmethod
     def _validate_url(cls, value: str) -> str:
         return _normalize_http_url(value, "gateway.nodes[].inference.base_url")
+
+    @field_validator("metadata_upload_base_url")
+    @classmethod
+    def _validate_metadata_upload_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().rstrip("/")
+        if not normalized:
+            raise ValueError(
+                "gateway.nodes[].inference.metadata_upload_base_url must not be empty"
+            )
+        return normalized
 
 
 class GatewayNodeConfig(_StrictModel):
@@ -39,6 +52,7 @@ class GatewayNodeConfig(_StrictModel):
     max_init_workers: int = Field(default=4, gt=0)
     max_run_workers: int = Field(default=2, gt=0)
     max_postrun_workers: int = Field(default=4, gt=0)
+    max_active_sessions: int | None = Field(default=None, gt=0)
     default_runtime: RuntimeSpec | None = None
 
     @model_validator(mode="before")
@@ -190,6 +204,7 @@ class TopologyConfig(_StrictModel):
                 "max_init_workers": node.max_init_workers,
                 "max_run_workers": node.max_run_workers,
                 "max_postrun_workers": node.max_postrun_workers,
+                "max_active_sessions": node.max_active_sessions,
                 "heartbeat_interval_seconds": self.gateway.heartbeat_interval_seconds,
             }
             for node in self.gateway.nodes

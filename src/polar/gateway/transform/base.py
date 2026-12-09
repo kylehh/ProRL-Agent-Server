@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import os
 from typing import Any
 
 
@@ -113,11 +114,19 @@ class BaseTransformer(ABC):
 
         request = self._merge_developer_role(request)
 
+        thinking_override = os.getenv("POLAR_GATEWAY_ENABLE_THINKING_OVERRIDE")
+        if thinking_override is not None and thinking_override not in ("true", "false"):
+            raise ValueError("POLAR_GATEWAY_ENABLE_THINKING_OVERRIDE must be true or false")
+
         if self._is_qwen35_model(model_name):
-            # Qwen3.5 outputs tool calls inside thinking; disable thinking.
-            # https://www.reddit.com/r/LocalLLaMA/comments/1sccqt2/i_think_i_got_solutions_for_qwen_35_tool_call_in/
+            # Preserve the historical default unless the operator overrides it.
             chat_template_kwargs = dict(request.get("chat_template_kwargs") or {})
-            chat_template_kwargs.setdefault("enable_thinking", False)
+            chat_template_kwargs["enable_thinking"] = False
+            request["chat_template_kwargs"] = chat_template_kwargs
+
+        if thinking_override is not None:
+            chat_template_kwargs = dict(request.get("chat_template_kwargs") or {})
+            chat_template_kwargs["enable_thinking"] = thinking_override == "true"
             request["chat_template_kwargs"] = chat_template_kwargs
 
         return request
