@@ -398,7 +398,8 @@ class InferenceClient:
                 await self._wait_before_retry(attempt, exc)
                 continue
             try:
-                payload = resp.json()
+                decode = getattr(self.engine, "decode_response", None)
+                payload = decode(resp) if decode else resp.json()
                 if getattr(self.engine, "completion_endpoint", None) != "/generate":
                     choices = payload.get("choices") if isinstance(payload, dict) else None
                     if not isinstance(choices, list) or not choices:
