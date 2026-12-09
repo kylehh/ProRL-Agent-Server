@@ -230,6 +230,13 @@ class InferenceClient:
             await budget.settle_async(owner_session_id, amount, response)
             return response
         except BaseException as exc:
+            if getattr(exc, "nothing_generated", False):
+                # Refused before any token was generated: usage is known to be zero.
+                try:
+                    await budget._run_off_thread(budget._release_reservation, owner_session_id, amount)
+                except (OSError, BudgetError):
+                    logger.exception("Token budget release failed for %s", owner_session_id)
+                raise
             try:
                 await budget.fail_async(owner_session_id)
             except (OSError, BudgetError):
