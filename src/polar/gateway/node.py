@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from tempfile import mkdtemp
@@ -18,7 +20,10 @@ from polar.gateway.dispatcher import (
     SessionStage,
 )
 from polar.gateway.session import SessionRegistry
-from polar.gateway.storage import SessionStore
+from polar.gateway.storage import (
+    BUDGET_TERMINAL_REASON_BY_CODE,
+    SessionStore,
+)
 from polar.agent.base import BaseHarness
 from polar.agent.factory import create_harness
 from polar.agent.models import AgentRunResult
@@ -55,6 +60,7 @@ class GatewayNodeManager:
         max_init_workers: int,
         max_run_workers: int,
         max_postrun_workers: int,
+        max_active_sessions: int | None,
         storage: SessionStore,
         session_registry: SessionRegistry,
         builders: StrategyRegistry,
@@ -63,12 +69,14 @@ class GatewayNodeManager:
         session_base_dir: str | None = None,
         rollout_server_url: str | None = None,
         heartbeat_interval_seconds: int = 30,
+        session_finalizer: Callable[[str], Awaitable[int]] | None = None,
     ) -> None:
         self.node_id = node_id
         self.gateway_url = gateway_url.rstrip("/")
         self.max_init_workers = max_init_workers
         self.max_run_workers = max_run_workers
         self.max_postrun_workers = max_postrun_workers
+        self.max_active_sessions = max_active_sessions
         self.storage = storage
         self.session_registry = session_registry
         self.builders = builders
@@ -80,6 +88,7 @@ class GatewayNodeManager:
             max_init_workers=max_init_workers,
             max_run_workers=max_run_workers,
             max_postrun_workers=max_postrun_workers,
+            max_active_sessions=max_active_sessions,
         )
         self._dispatcher.on_init = self._handle_init
         self._dispatcher.on_run = self._handle_run
@@ -88,6 +97,7 @@ class GatewayNodeManager:
 
         self._rollout_server_url = rollout_server_url.rstrip("/") if rollout_server_url else None
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        self._session_finalizer = session_finalizer
         self._control_client: httpx.AsyncClient | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
 
@@ -123,6 +133,7 @@ class GatewayNodeManager:
                     max_init_workers=self.max_init_workers,
                     max_run_workers=self.max_run_workers,
                     max_postrun_workers=self.max_postrun_workers,
+                    max_active_sessions=self.max_active_sessions,
                     heartbeat_interval_seconds=self._heartbeat_interval_seconds,
                 ).model_dump(mode="json"),
             )
@@ -163,7 +174,7 @@ class GatewayNodeManager:
                 task_id=request.task_id,
                 registered=True,
                 status=SessionStatus.REGISTERED,
-                metadata=dict(request.metadata),
+                metadata=self._safe_request_metadata(request),
             )
             self.storage.ensure_session(
                 info.session_id,
@@ -172,7 +183,7 @@ class GatewayNodeManager:
                 api_type=None,
                 task_id=info.task_id,
                 created_at=info.created_at.isoformat(),
-                metadata=dict(request.metadata),
+                metadata=self._safe_request_metadata(request),
             )
 
             timer = StageTimer()
@@ -323,7 +334,10 @@ class GatewayNodeManager:
             # Run
             steps = harness.run_steps(request.instruction)
             env = self._runtime_env(request, managed, include_agent_env=True)
-            agent_result = await self._run_exec_inputs(runtime, steps, env, managed)
+            from polar.gateway.budget_interrupt import run_with_budget_interrupt
+            agent_result = await run_with_budget_interrupt(
+                self._run_exec_inputs(runtime, steps, env, managed), runtime, request.session_id,
+                terminal_store=self.storage)
 
             # Postprocess always runs so harnesses can collect artifacts from
             # failed or timed-out agent runs before post-run evaluation.
@@ -349,7 +363,20 @@ class GatewayNodeManager:
         finally:
             if harness is not None:
                 managed.postrun_steps = harness.postrun_steps()
+            await self._finalize_inference_session_best_effort(request.session_id)
             managed.timer.mark("run", "finished")
+
+    async def _finalize_inference_session_best_effort(self, session_id: str) -> None:
+        if self._session_finalizer is None:
+            return
+        try:
+            await self._session_finalizer(session_id)
+        except Exception:
+            logger.warning(
+                "Dynamo session finalization failed for rollout session %s",
+                session_id,
+                exc_info=True,
+            )
 
     def _resolve_agent_harness(self, request: SessionDispatchRequest) -> BaseHarness:
         return create_harness(request.agent)
@@ -371,8 +398,9 @@ class GatewayNodeManager:
                     status="failed", return_code=-1, error="cancelled"
                 )
             merged_env = {**env, **(step.env or {})}
+            from polar.gateway.budget_interrupt import wrap_agent_command
             result = await runtime.exec(
-                step.command,
+                wrap_agent_command(step.command),
                 cwd=step.cwd,
                 env=merged_env,
                 timeout_sec=self._remaining_budget(managed),
@@ -586,6 +614,19 @@ class GatewayNodeManager:
                 update={"status": "ERROR", "error": agent_result.error or error}
             )
 
+        budget_terminal = self._budget_terminal_metadata(request.session_id)
+        trajectory_metadata = {
+            key: value
+            for key, value in trajectory.metadata.items()
+            if key != "polar_budget_terminal"
+        }
+        if budget_terminal is not None:
+            trajectory_metadata["polar_budget_terminal"] = budget_terminal
+        if trajectory_metadata != trajectory.metadata:
+            trajectory = trajectory.model_copy(
+                update={"metadata": trajectory_metadata}
+            )
+
         managed.timer.mark("eval", "started")
         try:
             if request.evaluator is not None:
@@ -612,6 +653,9 @@ class GatewayNodeManager:
             managed.timer.mark("eval", "finished")
 
         error = trajectory.error or error
+        metadata = self._safe_request_metadata(request)
+        if budget_terminal is not None:
+            metadata["polar_budget_terminal"] = budget_terminal
         return SessionResult(
             session_id=request.session_id,
             task_id=request.task_id,
@@ -620,8 +664,30 @@ class GatewayNodeManager:
             timing=managed.timer.to_session_timing(),
             node_id=self.node_id,
             error=error,
-            metadata=dict(request.metadata),
+            metadata=metadata,
         )
+
+    def _budget_terminal_metadata(self, session_id: str) -> dict[str, str] | None:
+        payload = self.storage.get_session_metadata(session_id) or {}
+        metadata = payload.get("metadata")
+        terminal = metadata.get("polar_budget_terminal") if isinstance(metadata, dict) else None
+        if not isinstance(terminal, dict):
+            return None
+        reason = terminal.get("reason")
+        code = terminal.get("code")
+        if not isinstance(reason, str) or not isinstance(code, str):
+            return None
+        if BUDGET_TERMINAL_REASON_BY_CODE.get(code) != reason:
+            return None
+        return {"reason": reason, "code": code}
+
+    @staticmethod
+    def _safe_request_metadata(request: SessionDispatchRequest) -> dict[str, object]:
+        return {
+            key: value
+            for key, value in request.metadata.items()
+            if key != "polar_budget_terminal"
+        }
 
     def _build_trajectory(self, request: SessionDispatchRequest) -> Trajectory:
         completion_session = self.storage.load_completion_session(request.session_id)
@@ -763,12 +829,15 @@ class GatewayNodeManager:
             agent_log_dir = runtime.runtime_agent_log_dir
             runtime_env = dict(runtime.spec.env)
         agent_env = dict(request.agent.env) if include_agent_env else {}
+        runtime_gateway_url = os.getenv(
+            "POLAR_RUNTIME_GATEWAY_URL", self.gateway_url
+        ).rstrip("/")
         return {
-            "ANTHROPIC_BASE_URL": self.gateway_url,
+            "ANTHROPIC_BASE_URL": runtime_gateway_url,
             "ANTHROPIC_API_KEY": request.session_id,
-            "OPENAI_BASE_URL": f"{self.gateway_url.rstrip('/')}/v1",
+            "OPENAI_BASE_URL": f"{runtime_gateway_url}/v1",
             "OPENAI_API_KEY": request.session_id,
-            "GOOGLE_API_URL": self.gateway_url,
+            "GOOGLE_API_URL": runtime_gateway_url,
             "GOOGLE_API_KEY": request.session_id,
             "SESSION_ID": request.session_id,
             "TASK_ID": request.task_id,
@@ -803,24 +872,30 @@ class GatewayNodeManager:
         timer: StageTimer,
         error: str,
     ) -> SessionResult:
+        metadata = self._safe_request_metadata(request)
+        budget_terminal = self._budget_terminal_metadata(request.session_id)
+        trajectory_metadata = {
+            "builder": request.builder.strategy,
+            "record_count": 0,
+            "task_metadata": dict(metadata),
+        }
+        if budget_terminal is not None:
+            metadata["polar_budget_terminal"] = budget_terminal
+            trajectory_metadata["polar_budget_terminal"] = budget_terminal
         return SessionResult(
             session_id=request.session_id,
             task_id=request.task_id,
             status="ERROR",
             trajectory=Trajectory(
                 status="ERROR",
-                metadata={
-                    "builder": request.builder.strategy,
-                    "record_count": 0,
-                    "task_metadata": dict(request.metadata),
-                },
+                metadata=trajectory_metadata,
                 traces=[],
                 error=error,
             ),
             timing=timer.to_session_timing(),
             node_id=self.node_id,
             error=error,
-            metadata=dict(request.metadata),
+            metadata=metadata,
         )
 
     def _timeout_result(
@@ -829,24 +904,30 @@ class GatewayNodeManager:
         timer: StageTimer,
         error: str,
     ) -> SessionResult:
+        metadata = self._safe_request_metadata(request)
+        budget_terminal = self._budget_terminal_metadata(request.session_id)
+        trajectory_metadata = {
+            "builder": request.builder.strategy,
+            "record_count": 0,
+            "task_metadata": dict(metadata),
+        }
+        if budget_terminal is not None:
+            metadata["polar_budget_terminal"] = budget_terminal
+            trajectory_metadata["polar_budget_terminal"] = budget_terminal
         return SessionResult(
             session_id=request.session_id,
             task_id=request.task_id,
             status="TIMEOUT",
             trajectory=Trajectory(
                 status="TIMEOUT",
-                metadata={
-                    "builder": request.builder.strategy,
-                    "record_count": 0,
-                    "task_metadata": dict(request.metadata),
-                },
+                metadata=trajectory_metadata,
                 traces=[],
                 error=error,
             ),
             timing=timer.to_session_timing(),
             node_id=self.node_id,
             error=error,
-            metadata=dict(request.metadata),
+            metadata=metadata,
         )
 
     def _cancelled_result(self, request: SessionDispatchRequest, timer: StageTimer) -> SessionResult:
