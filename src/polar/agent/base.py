@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 
 from polar.agent.models import AgentRunResult, AgentSpec
 from polar.runtime.base import BaseRuntime
@@ -15,6 +16,8 @@ class BaseHarness(ABC):
     Each harness converts structured AgentSpec configuration into a sequence
     of ExecInput commands that the gateway node runs inside a runtime.
     """
+
+    runs_in_runtime = True
 
     def __init__(
         self,
@@ -36,6 +39,17 @@ class BaseHarness(ABC):
     @abstractmethod
     def run_steps(self, instruction: str) -> list[ExecInput]:
         """Return the ordered list of commands to execute the agent task."""
+
+    async def execute(
+        self, runtime: BaseRuntime, instruction: str, env: dict[str, str],
+        execute_steps: Callable[[list[ExecInput]], Awaitable[AgentRunResult]],
+    ) -> AgentRunResult:
+        """Run the agent; the default preserves the existing runtime command loop.
+
+        Host SDK harnesses can override this method and set runs_in_runtime=False.
+        The gateway retains session deadlines, token budgets and finalization.
+        """
+        return await execute_steps(self.run_steps(instruction))
 
     def postrun_steps(self) -> list[ExecInput]:
         """Return best-effort commands to run during post-run teardown.

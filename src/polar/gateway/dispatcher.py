@@ -78,6 +78,7 @@ class ManagedSession:
     execution_deadline: float | None = None
     stage: SessionStage = SessionStage.INIT
     inflight: bool = False
+    host_execution_task: asyncio.Task[AgentRunResult] | None = None
 
     @property
     def session_id(self) -> str:
@@ -133,6 +134,7 @@ class SessionDispatcher:
         for managed in sessions:
             managed.cancel_requested = True
             managed.cancel_event.set()
+            await self._cancel_host_execution(managed)
             if managed.runtime is not None:
                 await managed.runtime.cancel()
         for task in self._workers:
@@ -165,27 +167,40 @@ class SessionDispatcher:
             managed = self._sessions.get(session_id)
             if managed is None:
                 return False
-            if managed.cancel_requested:
-                return True
-            managed.cancel_requested = True
-            managed.cancel_event.set()
+            already_cancelled = managed.cancel_requested
+            if not already_cancelled:
+                managed.cancel_requested = True
+                managed.cancel_event.set()
             # If the session is parked in READY (holding a ready slot), release it
             # and transition to POSTRUN so the postrun worker picks it up.
-            if managed.stage == SessionStage.READY and not managed.inflight:
+            if not already_cancelled and managed.stage == SessionStage.READY and not managed.inflight:
                 self._ready_slots.release()
                 managed.stage = SessionStage.POSTRUN
                 managed.inflight = False
                 should_enqueue_postrun = True
-            elif managed.stage == SessionStage.INIT and not managed.inflight:
+            elif not already_cancelled and managed.stage == SessionStage.INIT and not managed.inflight:
                 managed.stage = SessionStage.POSTRUN
                 managed.inflight = False
                 should_enqueue_postrun = True
+        await self._cancel_host_execution(managed)
+        if already_cancelled:
+            return True
         if managed.runtime is not None:
             await managed.runtime.cancel()
         if should_enqueue_postrun:
             self._notify_stage_change(managed)
             await self._postrun_queue.put(session_id)
         return True
+
+    @staticmethod
+    async def _cancel_host_execution(managed: ManagedSession) -> None:
+        task = managed.host_execution_task
+        if task is not None:
+            if not task.cancelling():
+                task.cancel()
+            # The host agent must stop inference and finish SDK cleanup before
+            # the runtime is destroyed or the session DELETE is acknowledged.
+            await asyncio.gather(task, return_exceptions=True)
 
     async def active_count(self) -> int:
         return (await self.snapshot()).active_count

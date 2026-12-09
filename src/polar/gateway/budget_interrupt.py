@@ -19,7 +19,8 @@ def wrap_agent_command(command):
     return "python3 -c " + shlex.quote(code) + " " + shlex.quote(command)
 
 
-async def run_with_budget_interrupt(operation, runtime, session_id, *, terminal_store=None):
+async def run_with_budget_interrupt(operation, runtime, session_id, *, terminal_store=None,
+                                    interrupt_runtime=True):
     root = os.environ.get("POLAR_SESSION_TOKEN_BUDGET_DIR")
     if os.environ.get("POLAR_TOKEN_BUDGET_MODE") != "interrupt_actual" or not root:
         return await operation
@@ -29,7 +30,7 @@ async def run_with_budget_interrupt(operation, runtime, session_id, *, terminal_
             return False
         state = json.loads(path.read_text())
         return state["used"] >= state["limit"]
-    task = asyncio.create_task(operation)
+    task = asyncio.ensure_future(operation)
     try:
         while not task.done():
             if await asyncio.to_thread(exhausted):
@@ -37,6 +38,14 @@ async def run_with_budget_interrupt(operation, runtime, session_id, *, terminal_
                     terminal_store.record_budget_terminal(
                         session_id, reason="budget_policy_stop",
                         code="session_token_budget_stopped")
+                if not interrupt_runtime:
+                    # A host SDK has no sandbox CLI process group. Await its
+                    # cancellation/finally handlers before building partial data.
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    from polar.agent.models import AgentRunResult
+                    return AgentRunResult(status="timeout", return_code=-1,
+                        error="Host agent stopped at the measured session token budget")
                 # The group contains the CLI, subagents, and foreground tools.
                 # Keep the container alive so fresh grading can use its patch.
                 code = (

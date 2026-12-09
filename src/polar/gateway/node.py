@@ -332,18 +332,27 @@ class GatewayNodeManager:
             await self._await_with_budget(harness.setup(runtime), managed)
 
             # Run
-            steps = harness.run_steps(request.instruction)
             env = self._runtime_env(request, managed, include_agent_env=True)
             from polar.gateway.budget_interrupt import run_with_budget_interrupt
-            agent_result = await run_with_budget_interrupt(
-                self._run_exec_inputs(runtime, steps, env, managed), runtime, request.session_id,
-                terminal_store=self.storage)
+            operation = harness.execute(runtime, request.instruction, env,
+                lambda steps: self._run_exec_inputs(runtime, steps, env, managed))
+            if not harness.runs_in_runtime:
+                operation = asyncio.create_task(operation)
+                managed.host_execution_task = operation
+            agent_result = await self._await_with_budget(run_with_budget_interrupt(
+                operation, runtime, request.session_id, terminal_store=self.storage,
+                interrupt_runtime=harness.runs_in_runtime), managed)
 
             # Postprocess always runs so harnesses can collect artifacts from
             # failed or timed-out agent runs before post-run evaluation.
             await self._await_with_budget(harness.postprocess(runtime, agent_result), managed)
             managed.agent_result = agent_result
 
+        except asyncio.CancelledError:
+            if not managed.cancel_requested:
+                raise
+            managed.agent_result = AgentRunResult(
+                status="failed", return_code=-1, error="cancelled")
         except GatewayExecutionTimeout as exc:
             # Don't set final_result — let _handle_postrun build a partial
             # trajectory from the completions captured so far.
@@ -361,6 +370,12 @@ class GatewayNodeManager:
                     f"agent execution failed: {exc}",
                 )
         finally:
+            task = managed.host_execution_task
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                managed.host_execution_task = None
             if harness is not None:
                 managed.postrun_steps = harness.postrun_steps()
             await self._finalize_inference_session_best_effort(request.session_id)
