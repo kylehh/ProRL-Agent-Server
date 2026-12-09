@@ -32,6 +32,8 @@ class PolarSlimeConfig:
     tokenizer_name_or_path: str | None
     add_generation_prompt: bool
     eval_dataset_name: str
+    routing_replay_num_layers: int | None
+    result_path_allowed_prefix: Path | None
 
 
 def resolve_polar_slime_config(args: Any) -> PolarSlimeConfig:
@@ -68,7 +70,20 @@ def resolve_polar_slime_config(args: Any) -> PolarSlimeConfig:
         raise ValueError("update_weights_interval must be greater than 0")
 
     max_concurrency = rollout_batch_size * max_async_level
-    max_session_concurrency = max_concurrency * group_size
+    derived_max_session_concurrency = max_concurrency * group_size
+    configured_session_cap = getattr(args, "polar_max_session_concurrency", None)
+    if configured_session_cap is None:
+        max_session_concurrency = derived_max_session_concurrency
+    else:
+        configured_session_cap = int(configured_session_cap)
+        if configured_session_cap < group_size:
+            raise ValueError(
+                "polar_max_session_concurrency must be at least "
+                f"n_samples_per_prompt ({group_size})"
+            )
+        max_session_concurrency = min(
+            derived_max_session_concurrency, configured_session_cap
+        )
     max_off_policy_steps = max_async_level + update_weights_interval
 
     request_timeout = getattr(args, "polar_request_timeout", None)
@@ -93,6 +108,24 @@ def resolve_polar_slime_config(args: Any) -> PolarSlimeConfig:
     if not 0.0 <= min_complete_accept_fraction <= 1.0:
         raise ValueError("polar_min_complete_accept_fraction must be between 0 and 1")
 
+    routing_replay_num_layers: int | None = None
+    if bool(getattr(args, "use_rollout_routing_replay", False)):
+        routing_replay_num_layers = int(getattr(args, "num_layers", 0) or 0)
+        if routing_replay_num_layers <= 0:
+            raise ValueError(
+                "num_layers must be greater than 0 when rollout routing replay is enabled"
+            )
+
+    result_path_allowed_prefix_value = getattr(
+        args, "polar_result_path_allowed_prefix", None
+    )
+    result_path_allowed_prefix: Path | None = None
+    if result_path_allowed_prefix_value is not None:
+        result_path_allowed_prefix = Path(str(result_path_allowed_prefix_value))
+        if not result_path_allowed_prefix.is_absolute():
+            raise ValueError("polar_result_path_allowed_prefix must be absolute")
+        result_path_allowed_prefix = result_path_allowed_prefix.resolve()
+
     return PolarSlimeConfig(
         rollout_server_url=str(rollout_server_url).rstrip("/"),
         task_template=task_template,
@@ -116,6 +149,8 @@ def resolve_polar_slime_config(args: Any) -> PolarSlimeConfig:
         tokenizer_name_or_path=getattr(args, "hf_checkpoint", None),
         add_generation_prompt=bool(getattr(args, "polar_add_generation_prompt", True)),
         eval_dataset_name=str(getattr(args, "polar_eval_dataset_name", "polar_eval")),
+        routing_replay_num_layers=routing_replay_num_layers,
+        result_path_allowed_prefix=result_path_allowed_prefix,
     )
 
 

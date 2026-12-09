@@ -14,12 +14,13 @@ import copy
 import json
 import logging
 import math
+import os
 import queue
 import statistics
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,8 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, Request
 
-from polar.rollout.models import TaskResult, TaskStatus
+from polar.platform.result_store import read_result_json
+from polar.rollout.models import SessionResult, TaskResult, TaskStatus
 from slime_bridge._messages import prompt_to_instruction_text
 from slime_bridge.adapter import RolloutLogprobError, session_result_to_samples
 from slime_bridge.config import (
@@ -39,6 +41,7 @@ from slime_bridge.config import (
 )
 
 logger = logging.getLogger(__name__)
+POLAR_DYNAMIC_SAMPLING_FILTER_SUPPORTED = True
 
 _POLL_INTERVAL = 2.0  # seconds between task-status polls (eval / no-callback path)
 _CALLBACK_FALLBACK_POLL_SECONDS = 60.0  # defensive backstop for dropped callbacks
@@ -51,6 +54,154 @@ class PolarRolloutSchedulerError(RuntimeError):
 
 class PolarLowCompleteAcceptFractionError(PolarRolloutSchedulerError):
     """Raised when a completed task has too few trainable completed sessions."""
+
+
+def _hydrate_task_result_from_paths(
+    config: PolarSlimeConfig, task_result: TaskResult
+) -> TaskResult:
+    """Load a path-delivered task result from the shared rollout store."""
+    if task_result.results or not task_result.result_paths:
+        return task_result
+    prefix = config.result_path_allowed_prefix
+    if prefix is None:
+        raise PolarRolloutSchedulerError(
+            "path-delivered rollout results require polar_result_path_allowed_prefix"
+        )
+
+    results: list[SessionResult] = []
+    session_ids: set[str] = set()
+    for result_path in task_result.result_paths:
+        path = Path(result_path)
+        if not path.is_absolute():
+            raise PolarRolloutSchedulerError(
+                f"rollout result path is not absolute: {result_path!r}"
+            )
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            raise PolarRolloutSchedulerError(
+                f"rollout result path is not readable: {result_path!r}"
+            ) from exc
+        if not resolved.is_relative_to(prefix):
+            raise PolarRolloutSchedulerError(
+                f"rollout result path escapes the allowed prefix: {result_path!r}"
+            )
+        try:
+            payload = read_result_json(resolved)
+            trajectory = payload.get("trajectory")
+            if not isinstance(trajectory, dict):
+                raise ValueError("result has no trajectory object")
+            trajectory.setdefault("status", payload.get("status"))
+            trajectory.setdefault("error", payload.get("error"))
+            result = SessionResult.model_validate(payload)
+            if result.task_id != task_result.task_id:
+                raise ValueError(
+                    f"result task_id {result.task_id!r} does not match "
+                    f"{task_result.task_id!r}"
+                )
+            if result.session_id in session_ids:
+                raise ValueError(f"duplicate session_id {result.session_id!r}")
+            session_ids.add(result.session_id)
+            results.append(result)
+        except Exception as exc:
+            raise PolarRolloutSchedulerError(
+                f"failed to hydrate rollout result: {result_path!r}"
+            ) from exc
+    return task_result.model_copy(update={"results": results})
+
+
+def _sample_field(sample: Any, name: str) -> Any:
+    if isinstance(sample, dict):
+        return sample.get(name)
+    return getattr(sample, name, None)
+
+
+def _persist_and_delete_dynamic_sampling_discard(
+    *,
+    rollout_id: int,
+    completed: Any,
+    reason: str,
+) -> Path:
+    """Persist exact rejected refs, then delete their scoped metadata blobs."""
+    discard_dir_text = os.environ.get("POLAR_DYNAMIC_SAMPLING_DISCARD_DIR")
+    allowed_prefix = os.environ.get("POLAR_DYNAMIC_SAMPLING_METADATA_PREFIX")
+    if not discard_dir_text or not os.path.isabs(discard_dir_text):
+        raise PolarRolloutSchedulerError(
+            "dynamic sampling requires an absolute "
+            "POLAR_DYNAMIC_SAMPLING_DISCARD_DIR"
+        )
+    if not allowed_prefix or not allowed_prefix.startswith("file://"):
+        raise PolarRolloutSchedulerError(
+            "dynamic sampling requires a file:// "
+            "POLAR_DYNAMIC_SAMPLING_METADATA_PREFIX"
+        )
+
+    prefix_path = Path(allowed_prefix.removeprefix("file://")).resolve()
+    records: list[dict[str, Any]] = []
+    for sample in completed.samples:
+        metadata_ref = _sample_field(sample, "rollout_metadata_ref")
+        if not isinstance(metadata_ref, dict):
+            raise PolarRolloutSchedulerError(
+                "rejected dynamic-sampling sample lacks rollout_metadata_ref"
+            )
+        uri = str(metadata_ref.get("uri", ""))
+        if not uri.startswith("file://"):
+            raise PolarRolloutSchedulerError(
+                f"rejected metadata URI is not file://: {uri!r}"
+            )
+        blob_path = Path(uri.removeprefix("file://")).resolve()
+        if os.path.commonpath((prefix_path, blob_path)) != str(prefix_path):
+            raise PolarRolloutSchedulerError(
+                f"rejected metadata URI escapes allowed prefix: {uri!r}"
+            )
+        if not blob_path.is_file():
+            raise PolarRolloutSchedulerError(
+                f"rejected metadata blob does not exist: {uri!r}"
+            )
+        metadata = _sample_field(sample, "metadata") or {}
+        polar_metadata = metadata.get("polar", {}) if isinstance(metadata, dict) else {}
+        result_metadata = polar_metadata.get("result_metadata", {})
+        records.append(
+            {
+                "sample_index": _sample_field(sample, "index"),
+                "sample_rollout_id": _sample_field(sample, "rollout_id"),
+                "session_id": polar_metadata.get("session_id"),
+                "trace_index": polar_metadata.get("trace_index"),
+                "accepted_rollout_id": polar_metadata.get("accepted_rollout_id"),
+                "policy_staleness": polar_metadata.get("policy_staleness"),
+                "policy_version": polar_metadata.get("policy_version"),
+                "scheduler_group_id": polar_metadata.get("scheduler_group_id"),
+                "instance_id": result_metadata.get("instance_id"),
+                "weight_versions": list(
+                    _sample_field(sample, "weight_versions") or []
+                ),
+                "rollout_metadata_ref": metadata_ref,
+            }
+        )
+
+    discard_dir = Path(discard_dir_text)
+    discard_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = discard_dir / (
+        f"rollout-{rollout_id:05d}-group-{completed.group_id}.json"
+    )
+    manifest = {
+        "schema": "polar.dynamic-sampling-discard.v1",
+        "rollout_id": rollout_id,
+        "group_id": completed.group_id,
+        "task_id": completed.task_id,
+        "reason": reason,
+        "samples": records,
+    }
+    with manifest_path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    directory_fd = os.open(discard_dir, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+    return manifest_path
 
 
 @dataclass(slots=True)
@@ -158,14 +309,14 @@ def _attach_scheduler_metadata(
 
 async def _submit_and_wait_for_task(
     client: httpx.AsyncClient,
-    base_url: str,
+    config: PolarSlimeConfig,
     payload: dict[str, Any],
     *,
     poll_interval: float = _POLL_INTERVAL,
 ) -> TaskResult:
     """Submit one task via the async endpoint and poll until terminal."""
     resp = await client.post(
-        f"{base_url}/rollout/task/submit",
+        f"{config.rollout_server_url}/rollout/task/submit",
         json=payload,
         headers={"Content-Type": "application/json"},
     )
@@ -175,7 +326,10 @@ async def _submit_and_wait_for_task(
     while True:
         await asyncio.sleep(poll_interval)
         try:
-            status_resp = await client.get(f"{base_url}/rollout/task/{task_id}")
+            status_resp = await client.get(
+                f"{config.rollout_server_url}/rollout/task/{task_id}",
+                timeout=15.0,
+            )
             status_resp.raise_for_status()
         except (
             httpx.HTTPStatusError,
@@ -188,12 +342,12 @@ async def _submit_and_wait_for_task(
         if status.status in ("completed", "failed"):
             break
 
-    return TaskResult(
+    return _hydrate_task_result_from_paths(config, TaskResult(
         task_id=task_id,
         status=status.status,
         results=status.results,
         result_paths=status.result_paths,
-    )
+    ))
 
 
 def _resolve_max_tokens(args: Any) -> int | None:
@@ -237,6 +391,7 @@ def _convert_task_result_to_samples(
                 trajectory_index=traj_idx,
                 reward_key=config.reward_key,
                 max_tokens=max_tokens,
+                routing_replay_num_layers=config.routing_replay_num_layers,
             )
         )
     return group_samples
@@ -677,6 +832,7 @@ class AsyncPolarRolloutWorker:
             rollout_step=pending.submitted_rollout_id,
         )
         task_result = await self._submit_with_callback(client, payload)
+        task_result = _hydrate_task_result_from_paths(self.config, task_result)
 
         rejection_reason = self._task_rejection_reason(task_result, pending.group)
         if rejection_reason is not None:
@@ -957,7 +1113,7 @@ async def _submit_eval_groups(
                 policy_version=rollout_id,
                 rollout_step=rollout_id,
             )
-            return await _submit_and_wait_for_task(client, config.rollout_server_url, payload)
+            return await _submit_and_wait_for_task(client, config, payload)
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         task_results = await asyncio.gather(
@@ -1146,6 +1302,102 @@ def _build_metrics(
 # ---------------------------------------------------------------------------
 # Public entrypoint
 # ---------------------------------------------------------------------------
+async def generate_polar_sample(input: Any) -> Any:
+    """Run one Harbor agent session through Miles' class-based async API.
+
+    Miles owns group submission, buffering, dynamic filtering, and staleness.
+    This adapter owns only the ProRL task lifecycle and converts its persisted
+    result back into one or more Miles samples.
+    """
+    args = input.args
+    sample = input.sample
+    config = resolve_polar_slime_config(args)
+    metadata = getattr(sample, "metadata", None)
+    if not isinstance(metadata, dict):
+        metadata = {}
+        sample.metadata = metadata
+    polar_metadata = metadata.setdefault("polar", {})
+    if not isinstance(polar_metadata, dict):
+        polar_metadata = {}
+        metadata["polar"] = polar_metadata
+    attempt = int(polar_metadata.get("fully_async_attempt", 0))
+    max_attempts = max(
+        1, int(os.environ.get("POLAR_FULLY_ASYNC_SAMPLE_MAX_ATTEMPTS", "4"))
+    )
+    sample_index = int(getattr(sample, "index", 0) or 0)
+    group_index = int(getattr(sample, "group_index", sample_index) or 0)
+
+    timeout = (
+        None
+        if config.request_timeout is None
+        else httpx.Timeout(config.request_timeout)
+    )
+    samples = sample
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for local_attempt in range(max_attempts):
+            current_attempt = attempt + local_attempt
+            polar_metadata["fully_async_attempt"] = current_attempt + 1
+            payload = _build_task_payload(
+                args=args,
+                config=config,
+                group=[sample],
+                rollout_id=sample_index,
+                task_position=sample_index,
+            )
+            payload["task_id"] = (
+                f"{payload['task_id']}-sample-{sample_index}"
+                f"-attempt-{current_attempt}"
+            )
+            try:
+                task_result = await _submit_and_wait_for_task(client, config, payload)
+                if task_result.status != "completed" or len(task_result.results) != 1:
+                    raise PolarRolloutSchedulerError(
+                        f"Task {task_result.task_id} returned status={task_result.status} "
+                        f"with {len(task_result.results)} sessions; expected one completed session"
+                    )
+                samples = _convert_task_result_to_samples(
+                    config,
+                    task_result,
+                    [sample],
+                    max_tokens=_resolve_max_tokens(args),
+                )
+                if not samples or not _has_trainable_tokens(samples):
+                    raise PolarRolloutSchedulerError(
+                        f"Task {task_result.task_id} produced zero trainable tokens"
+                    )
+                polar_metadata.pop("fully_async_error", None)
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                polar_metadata["fully_async_error"] = str(exc)
+                if local_attempt + 1 < max_attempts:
+                    logger.warning(
+                        "Retrying fully-async Polar sample in place "
+                        "(group=%s sample=%s attempt=%s/%s): %s",
+                        group_index,
+                        sample_index,
+                        local_attempt + 1,
+                        max_attempts,
+                        exc,
+                    )
+                    continue
+                logger.exception(
+                    "Fully-async Polar sample exhausted in-place attempts "
+                    "(group=%s sample=%s attempt=%s/%s)",
+                    group_index,
+                    sample_index,
+                    local_attempt + 1,
+                    max_attempts,
+                )
+                sample.status = sample.Status.ABORTED
+                samples = sample
+
+    from miles.rollout.base_types import GenerateFnOutput
+
+    return GenerateFnOutput(samples=samples)
+
+
 def generate_rollout_polar_async(args: Any, rollout_id: int, data_source: Any, evaluation: bool = False) -> Any:
     """Slime-compatible async rollout entrypoint.
 
@@ -1157,12 +1409,24 @@ def generate_rollout_polar_async(args: Any, rollout_id: int, data_source: Any, e
     if evaluation:
         return asyncio.run(_run_eval_rollout(args, rollout_id, data_source))
 
+    dynamic_filter_path = getattr(args, "dynamic_sampling_filter_path", None)
+    dynamic_filter = None
+    call_dynamic_filter = None
+    if dynamic_filter_path:
+        # Keep Miles optional for standalone ProRL users.  Training images put
+        # Miles on PYTHONPATH and can opt into its standard DAPO-style filter.
+        from miles.rollout.filter_hub.base_types import call_dynamic_filter
+        from miles.utils.misc import load_function
+
+        dynamic_filter = load_function(dynamic_filter_path)
+
     async_worker = get_global_async_worker(args, data_source)
     async_worker.set_rollout_context(rollout_id)
-    target = getattr(args, "rollout_batch_size", 1)
-    async_worker.request_groups(int(target))
+    target = int(getattr(args, "rollout_batch_size", 1))
+    async_worker.request_groups(target)
 
     data: list[list[Any]] = []
+    dynamic_filter_drop_counts: Counter[str] = Counter()
     start = time.monotonic()
     last_progress = start
 
@@ -1173,8 +1437,37 @@ def generate_rollout_polar_async(args: Any, rollout_id: int, data_source: Any, e
             rollout_id=rollout_id,
         )
         for completed in completed_groups:
-            data.append(completed.samples)
             made_progress = True
+            if dynamic_filter is not None:
+                assert call_dynamic_filter is not None
+                filter_output = call_dynamic_filter(
+                    dynamic_filter,
+                    args,
+                    completed.samples,
+                )
+                if not filter_output.keep:
+                    reason = filter_output.reason or "unspecified"
+                    dynamic_filter_drop_counts[reason] += 1
+                    discard_manifest = _persist_and_delete_dynamic_sampling_discard(
+                        rollout_id=rollout_id,
+                        completed=completed,
+                        reason=reason,
+                    )
+                    # drain_completed() marks every delivered group as
+                    # fulfilled before this outer filter runs.  Request one
+                    # replacement so the persistent worker keeps the target
+                    # number of accepted groups exact.
+                    async_worker.request_groups(1)
+                    logger.info(
+                        "Dynamic sampling dropped Polar group %s task=%s "
+                        "reason=%s manifest=%s; requested one replacement",
+                        completed.group_id,
+                        completed.task_id,
+                        reason,
+                        discard_manifest,
+                    )
+                    continue
+            data.append(completed.samples)
 
         now = time.monotonic()
         if made_progress:
@@ -1199,6 +1492,12 @@ def generate_rollout_polar_async(args: Any, rollout_id: int, data_source: Any, e
     rewards = [_extract_sample_reward(s, async_worker.config.reward_key) for s in flat]
     metrics: dict[str, Any] = {}
     metrics.update(_polar_extra_metrics(flat, rewards, async_worker.config.reward_key))
+    metrics.update(
+        {
+            f"rollout/dynamic_filter/drop_{reason}": count
+            for reason, count in dynamic_filter_drop_counts.items()
+        }
+    )
     return RolloutFnTrainOutput(samples=data, metrics=metrics)
 
 
@@ -1223,7 +1522,7 @@ def _maybe_dump_longest_trace_artifact(
     by_session: dict[str, list[Any]] = {}
     for group in data:
         for sample in group:
-            sid = getattr(sample, "session_id", None) or "unknown"
+            sid = _sample_session_id(sample) or "unknown"
             by_session.setdefault(sid, []).append(sample)
     if not by_session:
         return
@@ -1394,31 +1693,40 @@ def _is_truncated(sample: Any) -> bool:
 
 def _load_rollout_train_output_type() -> Any:
     try:
-        from slime.rollout.base_types import RolloutFnTrainOutput
-    except ImportError as exc:
-        raise ImportError(
-            "Slime is required to run Polar rollouts from a Slime trainer."
-        ) from exc
+        from miles.rollout.base_types import RolloutFnTrainOutput
+    except ImportError:
+        try:
+            from slime.rollout.base_types import RolloutFnTrainOutput
+        except ImportError as exc:
+            raise ImportError(
+                "Miles or Slime is required to run Polar training rollouts."
+            ) from exc
     return RolloutFnTrainOutput
 
 
 def _load_rollout_eval_output_type() -> Any:
     try:
-        from slime.rollout.base_types import RolloutFnEvalOutput
-    except ImportError as exc:
-        raise ImportError(
-            "Slime is required to run Polar evaluation rollouts from a Slime trainer."
-        ) from exc
+        from miles.rollout.base_types import RolloutFnEvalOutput
+    except ImportError:
+        try:
+            from slime.rollout.base_types import RolloutFnEvalOutput
+        except ImportError as exc:
+            raise ImportError(
+                "Miles or Slime is required to run Polar evaluation rollouts."
+            ) from exc
     return RolloutFnEvalOutput
 
 
 def _load_sample_type() -> Any:
     try:
-        from slime.utils.types import Sample
-    except ImportError as exc:
-        raise ImportError(
-            "Slime is required to build Polar evaluation samples from eval datasets."
-        ) from exc
+        from miles.utils.types import Sample
+    except ImportError:
+        try:
+            from slime.utils.types import Sample
+        except ImportError as exc:
+            raise ImportError(
+                "Miles or Slime is required to build Polar evaluation samples."
+            ) from exc
     return Sample
 
 
