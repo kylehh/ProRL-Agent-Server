@@ -102,6 +102,7 @@ multi-host deployments set explicit reachable URLs.
 node, so a gateway process always starts with the right ports, worker limits,
 and inference endpoint.
 
+
 ### Gateway admission
 
 Set a positive `gateway.nodes[].max_active_sessions` to cap all stages together,
@@ -113,3 +114,19 @@ pressure and leaves the node eligible for subsequent dispatches.
 An optional task metadata field `required_gateway_node_id` pins dispatch to a
 single registered node. If it is unavailable, dispatch waits within the session
 deadline. Omit the field to use normal load balancing.
+
+### External inference engines
+
+A trusted deployment can set `inference.import_path: my_provider:Engine`
+instead of `inference.engine`. The gateway imports one no-argument subclass of
+`polar.gateway.engine.InferenceEngine` on startup. Install the module on the
+gateway. Never populate this field from agent requests.
+
+The provider may set a relative `completion_endpoint` (starting with a slash),
+prepare a payload, decode the HTTP response, attach local context and normalize
+the result. Keep parser state on the prepared request to support concurrency.
+Declare permitted lower-case x- identity headers explicitly. Only seed and
+temperature from `request_metadata` are copied to the recorded request.
+
+By default no request is retried. An engine may opt into selected transient
+HTTP statuses (429, 502, 503, 504), up to three attempts using the same payload.
